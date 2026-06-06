@@ -1,7 +1,6 @@
 """
 EDGAR MCP Connector
 ===================
-
 A Model Context Protocol server that exposes SEC EDGAR (filings, full-text
 search, and XBRL fundamentals) to Claude. Built to feed the data inputs your
 project frameworks rely on:
@@ -29,11 +28,19 @@ SEC constraints honored (per the framework data blueprint, SRC-EDGAR):
     Requests without a valid contact UA can be throttled or blocked by SEC.
 
 Transports:
-  * stdio              (default) -> for local testing in Claude Desktop.
-  * streamable-http    -> for a publicly hosted URL that a claude.ai project
-                          can add as a custom connector. Select with
-                          MCP_TRANSPORT=http  (PORT, default 8000; HOST default
-                          0.0.0.0). The MCP endpoint is served at /mcp.
+  * stdio (default)     -> for local testing in Claude Desktop.
+  * streamable-http     -> for a publicly hosted URL that a claude.ai project
+                           can add as a custom connector. Select with
+                           MCP_TRANSPORT=http (PORT, default 8000; HOST default
+                           0.0.0.0). The MCP endpoint is served at /mcp.
+
+Hosting note (DNS-rebinding protection):
+  Recent MCP SDK versions validate the inbound Host header and reject anything
+  not on an allowlist that defaults to localhost only. Behind a proxy like
+  Render, the real domain in the Host header is rejected with HTTP 421
+  "Invalid Host header". We construct FastMCP with explicit TransportSecurity
+  settings so the deployed hostname is accepted. Override the host via the
+  MCP_ALLOWED_HOST env var if the public domain changes.
 """
 
 from __future__ import annotations
@@ -44,12 +51,13 @@ import time
 from typing import Any
 
 import httpx
+
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 
 # ----------------------------------------------------------------------------
 # Configuration
 # ----------------------------------------------------------------------------
-
 USER_AGENT = os.environ.get("SEC_EDGAR_USER_AGENT", "").strip()
 # SEC blocks/limits requests without a real contact. Fail loud, not silent.
 if not USER_AGENT or "@" not in USER_AGENT:
@@ -58,18 +66,26 @@ if not USER_AGENT or "@" not in USER_AGENT:
     USER_AGENT = USER_AGENT or "MISSING"
 
 MAX_RPS = float(os.environ.get("SEC_EDGAR_MAX_RPS", "8"))  # stay under SEC's 10/s
+EFTS = "https://efts.sec.gov/LATEST/search-index"  # full-text search backend
+DATA = "https://data.sec.gov"                      # submissions + XBRL
+WWW = "https://www.sec.gov"                         # static files + archives
 
-EFTS = "https://efts.sec.gov/LATEST/search-index"        # full-text search backend
-DATA = "https://data.sec.gov"                            # submissions + XBRL
-WWW = "https://www.sec.gov"                              # static files + archives
+# Hostname the public deployment is served from. Defaults to the Render domain
+# but can be overridden with the MCP_ALLOWED_HOST env var.
+_ALLOWED_HOST = os.environ.get("MCP_ALLOWED_HOST", "edgar-connector.onrender.com")
 
-mcp = FastMCP("sec-edgar")
+mcp = FastMCP(
+    "sec-edgar",
+    transport_security=TransportSecuritySettings(
+        allowed_hosts=[_ALLOWED_HOST, f"{_ALLOWED_HOST}:443"],
+        allowed_origins=[f"https://{_ALLOWED_HOST}"],
+    ),
+)
 
 
 # ----------------------------------------------------------------------------
 # Rate-limited HTTP layer
 # ----------------------------------------------------------------------------
-
 class _RateLimiter:
     """Simple async token bucket: never exceed MAX_RPS requests per second."""
 
@@ -88,7 +104,7 @@ class _RateLimiter:
 
 
 _limiter = _RateLimiter(MAX_RPS)
-_ticker_cache: dict[str, str] = {}   # TICKER -> zero-padded 10-digit CIK
+_ticker_cache: dict[str, str] = {}  # TICKER -> zero-padded 10-digit CIK
 _ticker_cache_at: float = 0.0
 
 
@@ -113,7 +129,6 @@ async def _get(url: str, params: dict | None = None) -> Any:
 # ----------------------------------------------------------------------------
 # CIK resolution
 # ----------------------------------------------------------------------------
-
 def _pad_cik(cik: str | int) -> str:
     digits = "".join(ch for ch in str(cik) if ch.isdigit())
     return digits.zfill(10)
@@ -151,7 +166,6 @@ async def _resolve_cik(ticker_or_cik: str) -> str:
 # ----------------------------------------------------------------------------
 # Tools
 # ----------------------------------------------------------------------------
-
 @mcp.tool()
 async def lookup_cik(query: str) -> dict:
     """Resolve a ticker symbol or company name to its SEC CIK number.
@@ -162,6 +176,7 @@ async def lookup_cik(query: str) -> dict:
 
     Args:
         query: A ticker (e.g. "AAPL") or part of a company name (e.g. "Beyond Meat").
+
     Returns:
         Matching companies with cik, ticker, name, and the EDGAR browse URL.
     """
@@ -237,12 +252,12 @@ async def company_filings(
     """List an issuer's SEC filings, newest first, with direct document URLs.
 
     This is the workhorse for filing-type monitoring:
-      * forms=["4"]                 -> insider transactions (SURGE UW-5)
-      * forms=["S-3","424B5","S-3ASR"] -> shelf / ATM offerings (SURGE UW-3)
-      * forms=["8-K"]               -> material events, corporate structure (Struct S6)
-      * forms=["S-1","424B4"]       -> IPO docs (Pre-IPO, IPO Alpha)
-      * forms=["10-K","10-Q"]       -> periodic financials
-      * forms=["13F-HR"]            -> institutional holdings (Income)
+      * forms=["4"]                       -> insider transactions (SURGE UW-5)
+      * forms=["S-3","424B5","S-3ASR"]    -> shelf / ATM offerings (SURGE UW-3)
+      * forms=["8-K"]                     -> material events, corporate structure (Struct S6)
+      * forms=["S-1","424B4"]             -> IPO docs (Pre-IPO, IPO Alpha)
+      * forms=["10-K","10-Q"]             -> periodic financials
+      * forms=["13F-HR"]                  -> institutional holdings (Income)
 
     History depth: the submissions API keeps the most recent ~1000 filings in
     one block and spills older ones into dated overflow files. Set deep=True
@@ -258,6 +273,7 @@ async def company_filings(
         limit: Max filings to return (default 40).
         deep: If True, also search the older overflow files, not just recent.
         max_overflow_files: Safety cap on overflow files fetched (default 12).
+
     Returns:
         Issuer identity plus a list of filings (form, filing_date, report_date,
         accession, primary_document, filing_index_url, primary_doc_url).
@@ -266,9 +282,9 @@ async def company_filings(
     data = await _get(f"{DATA}/submissions/CIK{cik}.json")
     cik_int = int(cik)
     wanted = {f.upper() for f in forms} if forms else None
+
     filings = data.get("filings", {})
     recent = filings.get("recent", {})
-
     rows: list[dict] = []
     done = _rows_from_block(recent, cik_int, wanted, since, until, rows, limit)
 
@@ -286,9 +302,9 @@ async def company_filings(
                 break
             f_to, f_from = f.get("filingTo", ""), f.get("filingFrom", "")
             if since and f_to and f_to < since:
-                continue          # entire file predates the window
+                continue  # entire file predates the window
             if until and f_from and f_from > until:
-                continue          # entire file postdates the window
+                continue  # entire file postdates the window
             block = await _get(f"{DATA}/submissions/{f['name']}")
             files_fetched += 1
             if _rows_from_block(block, cik_int, wanted, since, until, rows, limit):
@@ -323,10 +339,10 @@ async def full_text_search(
 
     Indexes filing bodies from 2001 onward (survivorship-free). Use for phrase
     hunts the form-type filter can't catch:
-      * query='"at-the-market"', forms=["424B5","S-3"]   -> active ATM offering (SURGE UW-3)
-      * query='"committed" capacity', forms=["8-K"]       -> customer capex (Struct S5)
-      * query="generative AI", forms=["10-K"]             -> AI-deployment language (ThirdWave)
-      * query="CFIUS", forms=["S-1"]                      -> foreign-control flag (IPO Alpha)
+      * query='"at-the-market"', forms=["424B5","S-3"] -> active ATM offering (SURGE UW-3)
+      * query='"committed" capacity', forms=["8-K"]    -> customer capex (Struct S5)
+      * query="generative AI", forms=["10-K"]          -> AI-deployment language (ThirdWave)
+      * query="CFIUS", forms=["S-1"]                   -> foreign-control flag (IPO Alpha)
 
     Args:
         query: Search phrase. Wrap in double quotes inside the string for an exact phrase.
@@ -334,6 +350,7 @@ async def full_text_search(
         ticker_or_cik: Optional issuer filter (ticker or CIK).
         startdt / enddt: Optional ISO date bounds "YYYY-MM-DD".
         limit: Max hits to return (default 20).
+
     Returns:
         Total hit count and a list of hits (form, filing_date, company, cik,
         accession, document_url).
@@ -354,7 +371,7 @@ async def full_text_search(
     hits = []
     for h in hits_obj.get("hits", [])[:limit]:
         src = h.get("_source", {})
-        _id = h.get("_id", "")           # e.g. "0000320193-23-000106:aapl-20230930.htm"
+        _id = h.get("_id", "")  # e.g. "0000320193-23-000106:aapl-20230930.htm"
         adsh, _, doc = _id.partition(":")
         ciks = src.get("ciks", [])
         cik_int = int(ciks[0]) if ciks else None
@@ -391,6 +408,7 @@ async def xbrl_concept(
 
     Pulls the as-reported values across every period the issuer has filed, so
     you can chart a trend (margins, coverage, leverage) without scraping HTML.
+
     Common tags (taxonomy 'us-gaap' unless noted):
       Revenues, RevenueFromContractWithCustomerExcludingAssessedTax,
       NetIncomeLoss, OperatingIncomeLoss, GrossProfit,
@@ -403,7 +421,8 @@ async def xbrl_concept(
         tag: The XBRL concept name (case-sensitive, e.g. "OperatingIncomeLoss").
         taxonomy: Usually "us-gaap"; "dei" for entity facts.
         unit: Optional unit filter (e.g. "USD", "USD/shares"). If omitted, the
-              first available unit is returned.
+            first available unit is returned.
+
     Returns:
         The concept label plus observations (value, unit, fiscal period, frame,
         form, filed date, start/end).
@@ -450,6 +469,7 @@ async def company_facts(ticker_or_cik: str, tags: list[str] | None = None) -> di
     Args:
         ticker_or_cik: Ticker or numeric CIK.
         tags: Optional list of XBRL concept names to return in full.
+
     Returns:
         Either the latest value per requested tag, or (if no tags given) the
         list of available concepts so you can pick.
@@ -457,7 +477,6 @@ async def company_facts(ticker_or_cik: str, tags: list[str] | None = None) -> di
     cik = await _resolve_cik(ticker_or_cik)
     data = await _get(f"{DATA}/api/xbrl/companyfacts/CIK{cik}.json")
     facts = data.get("facts", {})
-
     if not tags:
         index = {tax: sorted(concepts.keys()) for tax, concepts in facts.items()}
         return {
@@ -501,15 +520,16 @@ async def xbrl_frames(
 
     Useful for screening / ranking the universe on a metric (e.g. find every
     issuer's revenue for CY2024). Period formats:
-      annual:    "CY2024"
-      quarterly: "CY2024Q1"
-      instant:   "CY2024Q1I"  (balance-sheet point-in-time concepts)
+        annual:     "CY2024"
+        quarterly:  "CY2024Q1"
+        instant:    "CY2024Q1I"   (balance-sheet point-in-time concepts)
 
     Args:
         tag: XBRL concept name (e.g. "Revenues").
         period: Frame period string as above.
         unit: Unit (default "USD"; use "USD-per-shares" for per-share concepts).
         taxonomy: Usually "us-gaap".
+
     Returns:
         Per-company observations (cik, entity, value, accession-end) for the period.
     """
@@ -537,7 +557,6 @@ async def xbrl_frames(
 # ----------------------------------------------------------------------------
 # Entry point
 # ----------------------------------------------------------------------------
-
 if __name__ == "__main__":
     transport = os.environ.get("MCP_TRANSPORT", "stdio").lower()
     if transport in ("http", "streamable-http", "streamable_http"):
