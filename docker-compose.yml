@@ -1,0 +1,37 @@
+# Runs both MCP connectors + the scheduled ApeWisdom capture.
+# The archive DB lives on a named volume shared by the server and the cron loop,
+# so point-in-time history survives restarts.
+services:
+  edgar:
+    build: .
+    command: python server.py
+    environment:
+      MCP_TRANSPORT: http
+      PORT: "8000"
+      SEC_EDGAR_USER_AGENT: ${SEC_EDGAR_USER_AGENT:?set your contact UA}
+    ports: ["8000:8000"]
+
+  archive:
+    build: .
+    command: python archive_server.py
+    environment:
+      MCP_TRANSPORT: http
+      PORT: "8001"
+      ARCHIVE_DB_PATH: /data/pit_archive.db
+      SEC_EDGAR_USER_AGENT: ${SEC_EDGAR_USER_AGENT:?set your contact UA}
+    ports: ["8001:8001"]
+    volumes: ["pit_data:/data"]
+
+  archiver-cron:
+    build: .
+    # Snapshot the free PIT_NONE source on an interval. Set WATCHLIST + INTERVAL.
+    command: sh -c 'while true; do python archiver.py apewisdom $${WATCHLIST}; sleep $${INTERVAL}; done'
+    environment:
+      ARCHIVE_DB_PATH: /data/pit_archive.db
+      SEC_EDGAR_USER_AGENT: ${SEC_EDGAR_USER_AGENT:?set your contact UA}
+      WATCHLIST: ${WATCHLIST:-GME AMC BBBY}
+      INTERVAL: ${INTERVAL:-21600}   # 6h
+    volumes: ["pit_data:/data"]
+
+volumes:
+  pit_data:
